@@ -1130,3 +1130,39 @@ msgstr ""
 msgctxt "#30806"
 msgid "Force the full playlist to be media, regardless of what tags are present.  Since the introduction of multiple instances for PVR add-ons this option can be useful."
 msgstr ""
+
+msgctxt "#30140"
+msgid "HLS read-ahead buffer"
+msgstr ""
+
+msgctxt "#30141"
+msgid "Buffer HLS (m3u8) channels"
+msgstr ""
+
+msgctxt "#30142"
+msgid "Buffer length"
+msgstr ""
+
+msgctxt "#30143"
+msgid "Buffer before playback starts"
+msgstr ""
+
+msgctxt "#30144"
+msgid "Parallel downloads"
+msgstr ""
+
+msgctxt "#30750"
+msgid "Download live HLS channels ahead of playback, so that slow or failed segments do not interrupt the video. Applies to TV channels with unencrypted MPEG-TS segments; all other streams, and channels with an inputstream set, catchup or timeshift, are played as before."
+msgstr ""
+
+msgctxt "#30751"
+msgid "How far behind the live broadcast to play. A longer buffer survives longer network problems. The server limits it to the number of segments in its playlist, usually 30 to 100 seconds."
+msgstr ""
+
+msgctxt "#30752"
+msgid "How much video to download before playback starts. A higher value changes channels more slowly but gives a safer start."
+msgstr ""
+
+msgctxt "#30753"
+msgid "How many connections to download with. Many providers limit the speed of each connection, so more connections are faster. Reduce this if the provider limits the number of connections. A download that is stuck may use one more."
+msgstr ""

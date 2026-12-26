@@ -75,7 +75,7 @@ void StreamUtils::SetAllStreamProperties(std::vector<kodi::addon::PVRStreamPrope
     {
       std::string ffmpegStreamURL = StreamUtils::GetURLWithFFmpegReconnectOptions(streamURL, streamType, channel.GetProperty(PVR_STREAM_PROPERTY_INPUTSTREAM), channel.GetProperty("http-reconnect") == "true" , settings);
 
-      properties.emplace_back(PVR_STREAM_PROPERTY_STREAMURL, streamURL);
+      properties.emplace_back(PVR_STREAM_PROPERTY_STREAMURL, ffmpegStreamURL);
       if (!channel.HasMimeType() && StreamUtils::HasMimeType(streamType))
         properties.emplace_back(PVR_STREAM_PROPERTY_MIMETYPE, StreamUtils::GetMimeType(streamType));
 
@@ -187,7 +187,7 @@ void StreamUtils::SetAllStreamProperties(std::vector<kodi::addon::PVRStreamPrope
     {
       std::string ffmpegStreamURL = StreamUtils::GetURLWithFFmpegReconnectOptions(streamURL, streamType, mediaEntry.GetProperty(PVR_STREAM_PROPERTY_INPUTSTREAM), mediaEntry.GetProperty("http-reconnect") == "true" , settings);
 
-      properties.emplace_back(PVR_STREAM_PROPERTY_STREAMURL, streamURL);
+      properties.emplace_back(PVR_STREAM_PROPERTY_STREAMURL, ffmpegStreamURL);
       if (!mediaEntry.HasMimeType() && StreamUtils::HasMimeType(streamType))
         properties.emplace_back(PVR_STREAM_PROPERTY_MIMETYPE, StreamUtils::GetMimeType(streamType));
 

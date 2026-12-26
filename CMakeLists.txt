@@ -29,6 +29,7 @@ set(IPTV_SOURCES src/addon.cpp
                  src/iptvsimple/ChannelGroups.cpp
                  src/iptvsimple/ConnectionManager.cpp
                  src/iptvsimple/Epg.cpp
+                 src/iptvsimple/HlsBuffer.cpp
                  src/iptvsimple/InstanceSettings.cpp
                  src/iptvsimple/Media.cpp
                  src/iptvsimple/PlaylistLoader.cpp
@@ -58,6 +59,7 @@ set(IPTV_HEADERS src/addon.h
                  src/iptvsimple/ChannelGroups.h
                  src/iptvsimple/ConnectionManager.h
                  src/iptvsimple/Epg.h
+                 src/iptvsimple/HlsBuffer.h
                  src/iptvsimple/IConnectionListener.h
                  src/iptvsimple/InstanceSettings.h
                  src/iptvsimple/Media.h

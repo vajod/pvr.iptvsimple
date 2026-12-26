@@ -266,6 +266,12 @@ Advanced settings such as multicast relays.
 * **Inputstream name**: Use this inputsream as the default if there is not one supplied as a property (KODIPROP) of the channel. Use with care as this will disable any use of the addon's default stream inspection behaviour. Note that for `inputstream.ffmpegdirect` if both `mimetype` and `inputstream.ffmpegdirect.manifest_type` are unset stream inspection will still occur if required.
 * **MIME type**: Use this MIME type as the default if there is not one supplied as a property (KODIPROP) of the channel. Use with care as this will disable any use of the addon's default stream inspection behaviour.
 
+**HLS read-ahead buffer**: Kodi's player queues at most 8 seconds of video, less than one typical HLS segment, so one slow segment is enough to interrupt a channel. With this buffer the addon downloads the segments itself, ahead of playback, and retries failures. It applies to live TV channels whose playlist contains unencrypted MPEG-TS segments. All other streams, and channels that have an `inputstream` set or that use catchup or timeshift, are played as before.
+* **Buffer HLS (m3u8) channels**: Enable the read-ahead buffer.
+* **Buffer length**: How far behind the live broadcast to play, in seconds. The playlist of the provider sets the upper limit, usually 30 to 100 seconds.
+* **Buffer before playback starts**: How much video to download before playback starts, in seconds. A higher value changes channels more slowly but gives a safer start.
+* **Parallel downloads**: The number of connections to download with. Many providers limit the speed of each connection to less than the video needs, so more connections are faster. Reduce this if the provider limits the number of connections. A download that is stuck may use one more.
+
 ## Customising Config files
 
 The various config files have examples allowing users to create their own, making it possible to support custom config, currently regarding genres. The best way to learn about them is to read the config files themselves. Each contains details of how the config file works.

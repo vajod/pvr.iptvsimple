@@ -175,6 +175,10 @@ namespace iptvsimple
     int GetUdpxyPort() const { return m_udpxyPort; }
     bool UseFFmpegReconnect() const { return m_useFFmpegReconnect; }
     bool UseInputstreamAdaptiveforHls() const { return m_useInputstreamAdaptiveforHls; }
+    bool IsHlsBufferEnabled() const { return m_hlsBufferEnabled; }
+    int GetHlsBufferSecs() const { return m_hlsBufferSecs; }
+    int GetHlsBufferStartSecs() const { return m_hlsBufferStartSecs; }
+    int GetHlsBufferConnections() const { return m_hlsBufferConnections; }
     const std::string& GetDefaultUserAgent() const { return m_defaultUserAgent; }
     const std::string& GetDefaultInputstream() const { return m_defaultInputstream; }
     const std::string& GetDefaultMimeType() const { return m_defaultMimeType; }
@@ -339,6 +343,10 @@ namespace iptvsimple
     int m_udpxyPort = DEFAULT_UDPXY_MULTICAST_RELAY_PORT;
     bool m_useFFmpegReconnect = true;
     bool m_useInputstreamAdaptiveforHls = false;
+    bool m_hlsBufferEnabled = true;
+    int m_hlsBufferSecs = 60;
+    int m_hlsBufferStartSecs = 10;
+    int m_hlsBufferConnections = 4;
     std::string m_defaultUserAgent;
     std::string m_defaultInputstream;
     std::string m_defaultMimeType;

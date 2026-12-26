@@ -153,6 +153,10 @@ void InstanceSettings::ReadSettings()
   m_instance.CheckInstanceSettingInt("udpxyPort", m_udpxyPort);
   m_instance.CheckInstanceSettingBoolean("useFFmpegReconnect", m_useFFmpegReconnect);
   m_instance.CheckInstanceSettingBoolean("useInputstreamAdaptiveforHls", m_useInputstreamAdaptiveforHls);
+  m_instance.CheckInstanceSettingBoolean("hlsBufferEnabled", m_hlsBufferEnabled);
+  m_instance.CheckInstanceSettingInt("hlsBufferSecs", m_hlsBufferSecs);
+  m_instance.CheckInstanceSettingInt("hlsBufferStartSecs", m_hlsBufferStartSecs);
+  m_instance.CheckInstanceSettingInt("hlsBufferConnections", m_hlsBufferConnections);
   m_instance.CheckInstanceSettingString("defaultUserAgent", m_defaultUserAgent);
   m_instance.CheckInstanceSettingString("defaultInputstream", m_defaultInputstream);
   m_instance.CheckInstanceSettingString("defaultMimeType", m_defaultMimeType);
@@ -336,6 +340,14 @@ ADDON_STATUS InstanceSettings::SetSetting(const std::string& settingName, const 
     return SetSetting<bool, ADDON_STATUS>(settingName, settingValue, m_useFFmpegReconnect, ADDON_STATUS_OK, ADDON_STATUS_OK);
   else if (settingName == "useInputstreamAdaptiveforHls")
     return SetSetting<bool, ADDON_STATUS>(settingName, settingValue, m_useInputstreamAdaptiveforHls, ADDON_STATUS_OK, ADDON_STATUS_OK);
+  else if (settingName == "hlsBufferEnabled")
+    return SetSetting<bool, ADDON_STATUS>(settingName, settingValue, m_hlsBufferEnabled, ADDON_STATUS_OK, ADDON_STATUS_OK);
+  else if (settingName == "hlsBufferSecs")
+    return SetSetting<int, ADDON_STATUS>(settingName, settingValue, m_hlsBufferSecs, ADDON_STATUS_OK, ADDON_STATUS_OK);
+  else if (settingName == "hlsBufferStartSecs")
+    return SetSetting<int, ADDON_STATUS>(settingName, settingValue, m_hlsBufferStartSecs, ADDON_STATUS_OK, ADDON_STATUS_OK);
+  else if (settingName == "hlsBufferConnections")
+    return SetSetting<int, ADDON_STATUS>(settingName, settingValue, m_hlsBufferConnections, ADDON_STATUS_OK, ADDON_STATUS_OK);
   if (settingName == "defaultUserAgent")
     return SetStringSetting<ADDON_STATUS>(settingName, settingValue, m_defaultUserAgent, ADDON_STATUS_OK, ADDON_STATUS_OK);
   if (settingName == "defaultInputstream")
