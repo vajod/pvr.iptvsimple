@@ -52,6 +52,7 @@ set(IPTV_SOURCES src/addon.cpp
                  src/iptvsimple/utilities/WebUtils.cpp
                  src/iptvsimple/utilities/WebStreamExtractor.cpp
                  src/iptvsimple/utilities/CurlUtils.cpp
+                 src/iptvsimple/utilities/XmltvReader.cpp
                  )
 
 set(IPTV_HEADERS src/addon.h
@@ -88,6 +89,7 @@ set(IPTV_HEADERS src/addon.h
                  src/iptvsimple/utilities/XMLUtils.h
                  src/iptvsimple/utilities/WebStreamExtractor.h
                  src/iptvsimple/utilities/CurlUtils.h
+                 src/iptvsimple/utilities/XmltvReader.h
                  )
 
 addon_version(pvr.iptvsimple IPTV)

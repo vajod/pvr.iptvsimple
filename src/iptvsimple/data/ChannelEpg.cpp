@@ -8,12 +8,16 @@
 #include "ChannelEpg.h"
 
 #include "../utilities/XMLUtils.h"
+#include "../utilities/XmltvReader.h"
+
+#include <new>
 
 #include <kodi/tools/StringUtils.h>
 
 using namespace kodi::tools;
 using namespace iptvsimple;
 using namespace iptvsimple::data;
+using namespace iptvsimple::utilities;
 using namespace pugi;
 
 bool ChannelEpg::UpdateFrom(const xml_node& channelNode, Channels& channels, Media& media)
@@ -88,4 +92,61 @@ std::string ChannelEpg::GetJoinedDisplayNames()
     names.emplace_back(displayNamePair.m_displayName);
 
   return StringUtils::Join(names, EPG_STRING_TOKEN_SEPARATOR);
+}
+
+namespace
+{
+constexpr size_t PACK_MIN_SIZE = 4 * 1024;
+constexpr size_t PACK_MAX_SIZE = 64 * 1024;
+} // unnamed namespace
+
+void ChannelEpg::AddProgramme(const char* element, size_t length)
+{
+  m_programmes.append(element, length);
+  if (m_programmes.size() >= PACK_MAX_SIZE)
+    PackProgrammes();
+}
+
+void ChannelEpg::PackProgrammesIfLarge()
+{
+  if (m_programmes.size() >= PACK_MIN_SIZE)
+    PackProgrammes();
+}
+
+void ChannelEpg::PackProgrammes()
+{
+  if (m_programmes.empty())
+    return;
+
+  std::string packed = XmltvReader::Compress(m_programmes);
+  if (packed.empty())
+    throw std::bad_alloc();
+  m_packedProgrammes.push_back({std::move(packed), m_programmes.size()});
+  std::string().swap(m_programmes); // clear() would keep the memory
+}
+
+void ChannelEpg::ClearProgrammes()
+{
+  m_packedProgrammes.clear();
+  std::string().swap(m_programmes);
+}
+
+void ChannelEpg::ForEachProgramme(const std::function<void(const xml_node&)>& function) const
+{
+  const auto parse = [&function](const std::string& data)
+  {
+    xml_document xmlDoc;
+    xmlDoc.load_buffer(data.data(), data.size(), parse_default, encoding_utf8);
+    for (const auto& programmeNode : xmlDoc.children("programme"))
+      function(programmeNode);
+  };
+
+  std::string data;
+  for (const auto& packed : m_packedProgrammes)
+  {
+    if (XmltvReader::Decompress(packed.data, packed.length, data))
+      parse(data);
+  }
+  if (!m_programmes.empty())
+    parse(m_programmes);
 }

@@ -1,3 +1,7 @@
+v22.8.1
+- Load XMLTV files in small pieces and keep them compressed, large guides no longer exhaust the memory of small devices
+- Do not load the XMLTV file twice at startup
+
 v22.8.0
 - Add read-ahead buffer for live HLS channels, downloading over several connections, with settings for its length, start and connections
 - Fix FFmpeg http reconnect options never being passed to Kodi

@@ -11,6 +11,7 @@
 #include "../Media.h"
 #include "EpgEntry.h"
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -39,11 +40,14 @@ namespace iptvsimple
       const std::string& GetIconPath() const { return m_iconPath; }
       void SetIconPath(const std::string& value) { m_iconPath = value; }
 
-      std::map<time_t, EpgEntry>& GetEpgEntries() { return m_epgEntries; }
-      void AddEpgEntry(const EpgEntry& epgEntry)
-      {
-        m_epgEntries[epgEntry.GetStartTime()] = epgEntry;
-      }
+      // Programmes are kept as compressed XML. All of them together would need
+      // hundreds of megabytes, while only one channel is used at a time.
+      bool HasProgrammes() const { return !m_packedProgrammes.empty() || !m_programmes.empty(); }
+      void AddProgramme(const char* element, size_t length);
+      void PackProgrammes();
+      void PackProgrammesIfLarge();
+      void ClearProgrammes();
+      void ForEachProgramme(const std::function<void(const pugi::xml_node&)>& function) const;
 
       bool UpdateFrom(const pugi::xml_node& channelNode, iptvsimple::Channels& channels, iptvsimple::Media& media);
       bool CombineNamesAndIconPathFrom(const ChannelEpg& right);
@@ -52,7 +56,14 @@ namespace iptvsimple
       std::string m_id;
       std::vector<DisplayNamePair> m_displayNames;
       std::string m_iconPath;
-      std::map<time_t, EpgEntry> m_epgEntries;
+
+      struct PackedProgrammes
+      {
+        std::string data;
+        size_t length; // unpacked
+      };
+      std::vector<PackedProgrammes> m_packedProgrammes;
+      std::string m_programmes; // not packed yet
     };
   } //namespace data
 } //namespace iptvsimple

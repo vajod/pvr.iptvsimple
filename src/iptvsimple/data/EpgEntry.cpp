@@ -193,6 +193,21 @@ bool FirstRun(int start, int end)
 
 } // unnamed namespace
 
+bool EpgEntry::IsInWindow(const xml_node& programmeNode, int epgWindowsStart, int epgWindowsEnd,
+                          int minShiftTime, int maxShiftTime)
+{
+  std::string strStart, strStop;
+  if (!GetAttributeValue(programmeNode, "start", strStart) || !GetAttributeValue(programmeNode, "stop", strStop))
+    return false;
+
+  // Discard only if this is not a first run AND
+  //  - The programme end time + the max timeshift is earlier than the EPG window start OR
+  //  - The programme start time + the min timeshift is after than the EPG window end
+  // I.e. we discard any programme that does not start of finish during the EPG window
+  return FirstRun(epgWindowsStart, epgWindowsEnd) || (ParseDateTime(strStop) + maxShiftTime >= epgWindowsStart &&
+                                                      ParseDateTime(strStart) + minShiftTime <= epgWindowsEnd);
+}
+
 bool EpgEntry::UpdateFrom(const xml_node& programmeNode, const std::string& id,
                           int epgWindowsStart, int epgWindowsEnd, int minShiftTime, int maxShiftTime)
 {
@@ -206,11 +221,7 @@ bool EpgEntry::UpdateFrom(const xml_node& programmeNode, const std::string& id,
   GetAttributeValue(programmeNode, "catchup-id", m_catchupId);
   m_catchupId = StringUtils::Trim(m_catchupId);
 
-  // Discard only if this is not a first run AND
-  //  - The programme end time + the max timeshift is earlier than the EPG window start OR
-  //  - The programme start time + the min timeshift is after than the EPG window end
-  // I.e. we discard any programme that does not start of finish during the EPG window
-  if (!FirstRun(epgWindowsStart, epgWindowsEnd) && ((programmeEnd + maxShiftTime < epgWindowsStart) || (programmeStart + minShiftTime > epgWindowsEnd)))
+  if (!IsInWindow(programmeNode, epgWindowsStart, epgWindowsEnd, minShiftTime, maxShiftTime))
     return false;
 
   m_broadcastId = static_cast<int>(programmeStart);

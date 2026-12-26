@@ -50,6 +50,8 @@ namespace iptvsimple
       void UpdateTo(kodi::addon::PVREPGTag& left, int iChannelUid, int timeShift, const std::vector<EpgGenre>& genres);
       bool UpdateFrom(const pugi::xml_node& programmeNode, const std::string& id,
                       int epgWindowsStart, int epgWindowsEnd, int minShiftTime, int maxShiftTime);
+      static bool IsInWindow(const pugi::xml_node& programmeNode, int epgWindowsStart, int epgWindowsEnd,
+                             int minShiftTime, int maxShiftTime);
 
     private:
       bool SetEpgGenre(std::vector<EpgGenre> genreMappings);

@@ -13,11 +13,15 @@
 #include "data/ChannelEpg.h"
 #include "data/EpgEntry.h"
 #include "data/EpgGenre.h"
+#include "utilities/XmltvReader.h"
 
+#include <chrono>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include <kodi/Filesystem.h>
 #include <kodi/addon-instance/PVR.h>
 
 namespace iptvsimple
@@ -28,12 +32,8 @@ namespace iptvsimple
   static const std::string GENRE_ADDON_DATA_BASE_DIR = ADDON_DATA_BASE_DIR + GENRE_DIR;
   static const int DEFAULT_EPG_MAX_DAYS = 3;
 
-  enum class XmltvFileFormat
-  {
-    NORMAL,
-    TAR_ARCHIVE,
-    INVALID
-  };
+  // Loaded in addition, so that the first request by Kodi is covered
+  static const int WINDOW_MARGIN_SECS = 60 * 60;
 
   class InstanceSettings;
 
@@ -55,14 +55,14 @@ namespace iptvsimple
     int GetEPGTimezoneShiftSecs(const data::Channel& myChannel) const;
 
   private:
-    static const XmltvFileFormat GetXMLTVFileFormat(const char* buffer);
     static void MoveOldGenresXMLFileToNewLocation();
 
     bool LoadEPG(time_t iStart, time_t iEnd);
-    bool GetXMLTVFileWithRetries(std::string& data);
-    char* FillBufferFromXMLTVData(std::string& data, std::string& decompressedData);
-    bool LoadChannelEpgs(const pugi::xml_node& rootElement);
-    void LoadEpgEntries(const pugi::xml_node& rootElement, int epgWindowStart, int epgWindowEnd);
+    bool LoadXMLTV(time_t epgWindowStart, time_t epgWindowEnd);
+    bool OpenXMLTVFileWithRetries(kodi::vfs::CFile& file);
+    utilities::XmltvReader::Result ReadXMLTV(kodi::vfs::CFile& file, bool readChannels, bool readProgrammes, int& programmes, bool& channelsAfterProgrammes);
+    void SetShiftTimes();
+    void ClearChannelEpgs();
     bool LoadGenres();
 
     void MergeEpgDataIntoMedia();
@@ -71,6 +71,9 @@ namespace iptvsimple
     data::ChannelEpg* FindEpgForChannel(const data::Channel& channel) const;
     data::ChannelEpg* FindEpgForMediaEntry(const data::MediaEntry& mediaEntry) const;
     void ApplyChannelsLogosFromEPG();
+
+    // Valid until the entries of another channel are requested
+    std::map<time_t, data::EpgEntry>& GetEpgEntries(const data::ChannelEpg& channelEpg) const;
 
     std::string m_xmltvLocation;
     int m_epgTimeShift;
@@ -82,9 +85,18 @@ namespace iptvsimple
     long m_epgMaxPastDaysSeconds;
     long m_epgMaxFutureDaysSeconds;
 
+    bool m_loaded = false;
+    std::chrono::steady_clock::time_point m_loadedTime;
+    time_t m_loadedWindowStart = 0;
+    time_t m_loadedWindowEnd = 0;
+    int m_minShiftTime = 0;
+    int m_maxShiftTime = 0;
+
     iptvsimple::Channels& m_channels;
     iptvsimple::Media& m_media;
     std::vector<data::ChannelEpg> m_channelEpgs;
+    mutable const data::ChannelEpg* m_unpackedChannel = nullptr;
+    mutable std::map<time_t, data::EpgEntry> m_unpackedEntries;
     std::vector<iptvsimple::data::EpgGenre> m_genreMappings;
 
     kodi::addon::CInstancePVRClient* m_client;

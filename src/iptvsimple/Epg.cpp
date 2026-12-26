@@ -9,11 +9,16 @@
 
 #include "utilities/FileUtils.h"
 #include "utilities/Logger.h"
+#include "utilities/WebUtils.h"
 #include "utilities/XMLUtils.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cstring>
+#include <new>
 #include <regex>
 #include <thread>
+#include <unordered_map>
 
 #include <kodi/tools/StringUtils.h>
 #include <pugixml.hpp>
@@ -52,7 +57,7 @@ bool Epg::Init(int epgMaxPastDays, int epgMaxFutureDays)
     // or not kodi considers it necessary when either 1) we need the EPG logos or 2) for
     // catchup we need a local store of the EPG data
     time_t now = std::time(nullptr);
-    LoadEPG(now - m_epgMaxPastDaysSeconds, now + m_epgMaxFutureDaysSeconds);
+    LoadEPG(now - m_epgMaxPastDaysSeconds, now + m_epgMaxFutureDaysSeconds + WINDOW_MARGIN_SECS);
     MergeEpgDataIntoMedia();
   }
 
@@ -61,7 +66,7 @@ bool Epg::Init(int epgMaxPastDays, int epgMaxFutureDays)
 
 void Epg::Clear()
 {
-  m_channelEpgs.clear();
+  ClearChannelEpgs();
   m_genreMappings.clear();
 }
 
@@ -87,6 +92,21 @@ void Epg::SetEPGMaxFutureDays(int epgMaxFutureDays)
 
 bool Epg::LoadEPG(time_t epgWindowStart, time_t epgWindowEnd)
 {
+  try
+  {
+    return LoadXMLTV(epgWindowStart, epgWindowEnd);
+  }
+  catch (const std::bad_alloc&)
+  {
+    // Better no guide than taking Kodi down
+    ClearChannelEpgs();
+    Logger::Log(LEVEL_ERROR, "%s - Not enough memory for the EPG. EPG not loaded.", __FUNCTION__);
+    return false;
+  }
+}
+
+bool Epg::LoadXMLTV(time_t epgWindowStart, time_t epgWindowEnd)
+{
   auto started = std::chrono::high_resolution_clock::now();
   Logger::Log(LEVEL_DEBUG, "%s - EPG Load Start", __FUNCTION__);
 
@@ -96,45 +116,52 @@ bool Epg::LoadEPG(time_t epgWindowStart, time_t epgWindowEnd)
     return false;
   }
 
-  std::string data;
+  kodi::vfs::CFile file;
+  if (!OpenXMLTVFileWithRetries(file))
+    return false;
 
-  if (GetXMLTVFileWithRetries(data))
+  ClearChannelEpgs();
+  m_loadedWindowStart = epgWindowStart;
+  m_loadedWindowEnd = epgWindowEnd;
+  SetShiftTimes();
+
+  int programmes = 0;
+  bool channelsAfterProgrammes = false;
+  XmltvReader::Result result = ReadXMLTV(file, true, true, programmes, channelsAfterProgrammes);
+
+  if (channelsAfterProgrammes && result == XmltvReader::Result::COMPLETE)
   {
-    std::string decompressedData;
-    char* buffer = FillBufferFromXMLTVData(data, decompressedData);
-
-    if (!buffer)
-      return false;
-
-    xml_document xmlDoc;
-    xml_parse_result result = xmlDoc.load_string(buffer);
-
-    if (!result)
+    // Programmes may have been skipped because their channel was not known yet
+    file.Close();
+    if (OpenXMLTVFileWithRetries(file))
     {
-      std::string errorString;
-      int offset = GetParseErrorString(buffer, result.offset, errorString);
-      Logger::Log(LEVEL_ERROR, "%s - Unable parse EPG XML: %s, offset: %d: \n[ %s \n]", __FUNCTION__, result.description(), offset, errorString.c_str());
-      return false;
+      for (auto& channelEpg : m_channelEpgs)
+        channelEpg.ClearProgrammes();
+      programmes = 0;
+      result = ReadXMLTV(file, false, true, programmes, channelsAfterProgrammes);
     }
-
-    const auto& rootElement = xmlDoc.child("tv");
-    if (!rootElement)
-    {
-      Logger::Log(LEVEL_ERROR, "%s - Invalid EPG XML: no <tv> tag found", __FUNCTION__);
-      return false;
-    }
-
-    if (!LoadChannelEpgs(rootElement))
-      return false;
-
-    LoadEpgEntries(rootElement, epgWindowStart, epgWindowEnd);
-
-    xmlDoc.reset();
   }
-  else
+  file.Close();
+
+  for (auto& channelEpg : m_channelEpgs)
+    channelEpg.PackProgrammes();
+
+  if (result == XmltvReader::Result::INVALID)
   {
+    Logger::Log(LEVEL_ERROR, "%s - Invalid EPG file '%s': unable to parse file.", __FUNCTION__, WebUtils::RedactUrl(m_xmltvLocation).c_str());
     return false;
   }
+  if (result == XmltvReader::Result::INCOMPLETE)
+    Logger::Log(LEVEL_ERROR, "%s - EPG file '%s' is damaged or incomplete, using the part that could be read.", __FUNCTION__, WebUtils::RedactUrl(m_xmltvLocation).c_str());
+
+  if (m_channelEpgs.empty())
+  {
+    Logger::Log(LEVEL_ERROR, "%s - EPG channels not found.", __FUNCTION__);
+    return false;
+  }
+
+  Logger::Log(LEVEL_INFO, "%s - Loaded '%d' EPG channels.", __FUNCTION__, static_cast<int>(m_channelEpgs.size()));
+  Logger::Log(LEVEL_INFO, "%s - Loaded '%d' EPG entries.", __FUNCTION__, programmes);
 
   LoadGenres();
 
@@ -146,223 +173,155 @@ bool Epg::LoadEPG(time_t epgWindowStart, time_t epgWindowEnd)
 
   Logger::Log(LEVEL_INFO, "%s - EPG Loaded - %d (ms)", __FUNCTION__, milliseconds);
 
+  m_loaded = true;
+  m_loadedTime = std::chrono::steady_clock::now();
   return true;
 }
 
-bool Epg::GetXMLTVFileWithRetries(std::string& data)
+bool Epg::OpenXMLTVFileWithRetries(kodi::vfs::CFile& file)
 {
-  int bytesRead = 0;
-  int count = 0;
-
   // Cache is only allowed if refresh mode is disabled
-  bool useEPGCache = m_settings->GetM3URefreshMode() != RefreshMode::DISABLED ? false : m_settings->UseEPGCache();
+  const bool useEPGCache = m_settings->GetM3URefreshMode() != RefreshMode::DISABLED ? false : m_settings->UseEPGCache();
 
-  while (count < 3) // max 3 tries
+  for (int count = 1; count <= 3; ++count) // max 3 tries
   {
-    if ((bytesRead = FileUtils::GetCachedFileContents(m_settings, m_settings->GetXMLTVCacheFilename(), m_xmltvLocation, data, useEPGCache)) != 0)
-      break;
+    if (FileUtils::OpenCachedFile(m_settings, m_settings->GetXMLTVCacheFilename(), m_xmltvLocation, file, useEPGCache))
+      return true;
 
-    Logger::Log(LEVEL_ERROR, "%s - Unable to load EPG file '%s':  file is missing or empty. :%dth try.", __FUNCTION__, m_xmltvLocation.c_str(), ++count);
+    Logger::Log(LEVEL_ERROR, "%s - Unable to load EPG file '%s':  file is missing or empty. :%dth try.", __FUNCTION__, WebUtils::RedactUrl(m_xmltvLocation).c_str(), count);
 
     if (count < 3)
-      std::this_thread::sleep_for(std::chrono::microseconds(2 * 1000 * 1000)); // sleep 2 sec before next try.
+      std::this_thread::sleep_for(std::chrono::seconds(2)); // sleep 2 sec before next try.
   }
 
-  if (bytesRead == 0)
-  {
-    Logger::Log(LEVEL_ERROR, "%s - Unable to load EPG file '%s':  file is missing or empty. After %d tries.", __FUNCTION__, m_xmltvLocation.c_str(), count);
-    return false;
-  }
-
-  return true;
+  Logger::Log(LEVEL_ERROR, "%s - Unable to load EPG file '%s':  file is missing or empty. After 3 tries.", __FUNCTION__, WebUtils::RedactUrl(m_xmltvLocation).c_str());
+  return false;
 }
 
-char* Epg::FillBufferFromXMLTVData(std::string& data, std::string& decompressedData)
+XmltvReader::Result Epg::ReadXMLTV(kodi::vfs::CFile& file, bool readChannels, bool readProgrammes, int& programmes, bool& channelsAfterProgrammes)
 {
-  char* buffer = nullptr;
-
-  // gzip packed
-  if (data[0] == '\x1F' && data[1] == '\x8B' && data[2] == '\x08')
+  // Channels can be combined with ones found earlier and are looked up for every programme
+  std::unordered_map<std::string, size_t> channelIndex;
+  const auto indexKey = [this](std::string id)
   {
-    if (!FileUtils::GzipInflate(data, decompressedData))
-    {
-      Logger::Log(LEVEL_ERROR, "%s - Invalid EPG file '%s': unable to decompress gzip file.", __FUNCTION__, m_xmltvLocation.c_str());
-      return nullptr;
-    }
-    buffer = &(decompressedData[0]);
-  }
-  // xz packed
-  else if (data[0] == '\xFD' && data[1] == '7' && data[2] == 'z' &&
-           data[3] == 'X' && data[4] == 'Z' && data[5] == '\x00')
-  {
-    if (!FileUtils::XzDecompress(data, decompressedData))
-    {
-      Logger::Log(LEVEL_ERROR, "%s - Invalid EPG file '%s': unable to decompress xz/7z file.", __FUNCTION__, m_xmltvLocation.c_str());
-      return nullptr;
-    }
-    buffer = &(decompressedData[0]);
-  }
-  else
-  {
-    buffer = &(data[0]);
-  }
+    if (m_settings->IgnoreCaseForEpgChannelIds())
+      StringUtils::ToLower(id);
+    return id;
+  };
+  for (size_t i = 0; i < m_channelEpgs.size(); ++i)
+    channelIndex.emplace(indexKey(m_channelEpgs[i].GetId()), i);
 
-  XmltvFileFormat fileFormat = GetXMLTVFileFormat(buffer);
+  bool haveProgrammes = false;
+  size_t currentChannel = std::string::npos;
+  xml_document xmlDoc;
 
-  if (fileFormat == XmltvFileFormat::INVALID)
-  {
-    Logger::Log(LEVEL_ERROR, "%s - Invalid EPG file '%s': unable to parse file.", __FUNCTION__, m_xmltvLocation.c_str());
-    return nullptr;
-  }
-
-  if (fileFormat == XmltvFileFormat::TAR_ARCHIVE)
-    buffer += 0x200; // RECORDSIZE = 512
-
-  return buffer;
-}
-
-namespace {
-
-char GetLastValidCharInBuffer(const char* buffer)
-{
-  size_t charIndex = std::strlen(buffer) - 1;
-  char lastValidChar = buffer[charIndex];
-
-  while (charIndex != 0 &&
-         (buffer[charIndex] == ' ' ||
-          buffer[charIndex] == '\t'||
-          buffer[charIndex] == '\n' ||
-          buffer[charIndex] == '\r' ||
-          buffer[charIndex] == '\f' ||
-          buffer[charIndex] == '\v'))
-  {
-    lastValidChar = buffer[--charIndex];
-  }
-
-  return lastValidChar;
-}
-
-} // unnamed namespace
-
-const XmltvFileFormat Epg::GetXMLTVFileFormat(const char* buffer)
-{
-  if (!buffer)
-    return XmltvFileFormat::INVALID;
-
-  if ((buffer[0] == '\x3C' && GetLastValidCharInBuffer(buffer) == '\x3E') || // Start with < and ends with >
-      (buffer[0] == '\x3C' && buffer[1] == '\x3F' &&  buffer[2] == '\x78' && // xml should starts with '<?xml'
-       buffer[3] == '\x6D' && buffer[4] == '\x6C'))
-  {
-    return XmltvFileFormat::NORMAL;
-  }
-
-  // check for BOM
-  if (buffer[0] != '\xEF' || buffer[1] != '\xBB' || buffer[2] != '\xBF')
-  {
-    // check for tar archive
-    if (strcmp(buffer + 0x101, "ustar") || strcmp(buffer + 0x101, "GNUtar"))
-      return XmltvFileFormat::TAR_ARCHIVE;
-    else
-      return XmltvFileFormat::INVALID;
-  }
-
-  return XmltvFileFormat::NORMAL;
-}
-
-bool Epg::LoadChannelEpgs(const xml_node& rootElement)
-{
-  if (!rootElement)
-    return false;
-
-  m_channelEpgs.clear();
-
-  for (const auto& channelNode : rootElement.children("channel"))
-  {
-    ChannelEpg channelEpg;
-
-    if (channelEpg.UpdateFrom(channelNode, m_channels, m_media))
-    {
-      ChannelEpg* existingChannelEpg = FindEpgForChannel(channelEpg.GetId());
-      if (existingChannelEpg)
+  return XmltvReader::Read(
+      [&file](char* buffer, size_t size) { return static_cast<long>(file.Read(buffer, size)); },
+      [&](const char* element, size_t length)
       {
-        if (existingChannelEpg->CombineNamesAndIconPathFrom(channelEpg))
-          Logger::Log(LEVEL_DEBUG, "%s - Combined channel EPG with id '%s' now has display names: '%s'", __FUNCTION__, channelEpg.GetId().c_str(), channelEpg.GetJoinedDisplayNames().c_str());
+        const bool isProgramme = length > 10 && std::strncmp(element, "<programme", 10) == 0;
+        const bool isChannel = length > 8 && std::strncmp(element, "<channel", 8) == 0;
+        if ((!isProgramme || !readProgrammes) && (!isChannel || !readChannels))
+          return true;
 
-        continue;
-      }
+        // One damaged element should not prevent loading the others
+        if (!xmlDoc.load_buffer(element, length, parse_default, encoding_utf8))
+          return true;
 
-      Logger::Log(LEVEL_DEBUG, "%s - Loaded channel EPG with id '%s' with display names: '%s'", __FUNCTION__, channelEpg.GetId().c_str(), channelEpg.GetJoinedDisplayNames().c_str());
+        if (const auto channelNode = xmlDoc.child("channel"))
+        {
+          channelsAfterProgrammes = channelsAfterProgrammes || haveProgrammes;
 
-      m_channelEpgs.emplace_back(channelEpg);
-    }
-  }
+          ChannelEpg channelEpg;
+          if (!channelEpg.UpdateFrom(channelNode, m_channels, m_media))
+            return true;
 
-  if (m_channelEpgs.size() == 0)
-  {
-    Logger::Log(LEVEL_ERROR, "%s - EPG channels not found.", __FUNCTION__);
-    return false;
-  }
-  else
-  {
-    Logger::Log(LEVEL_INFO, "%s - Loaded '%d' EPG channels.", __FUNCTION__, m_channelEpgs.size());
-  }
+          const auto [existing, isNew] = channelIndex.emplace(indexKey(channelEpg.GetId()), m_channelEpgs.size());
+          if (isNew)
+          {
+            Logger::Log(LEVEL_DEBUG, "%s - Loaded channel EPG with id '%s' with display names: '%s'", __FUNCTION__, channelEpg.GetId().c_str(), channelEpg.GetJoinedDisplayNames().c_str());
+            m_channelEpgs.emplace_back(std::move(channelEpg));
+          }
+          else if (m_channelEpgs[existing->second].CombineNamesAndIconPathFrom(channelEpg))
+          {
+            Logger::Log(LEVEL_DEBUG, "%s - Combined channel EPG with id '%s' now has display names: '%s'", __FUNCTION__, channelEpg.GetId().c_str(), channelEpg.GetJoinedDisplayNames().c_str());
+          }
+        }
+        else if (const auto programmeNode = xmlDoc.child("programme"))
+        {
+          haveProgrammes = true;
 
-  return true;
+          std::string id;
+          if (!GetAttributeValue(programmeNode, "channel", id))
+            return true;
+
+          const auto channel = channelIndex.find(indexKey(id));
+          if (channel == channelIndex.end() ||
+              !EpgEntry::IsInWindow(programmeNode, static_cast<int>(m_loadedWindowStart), static_cast<int>(m_loadedWindowEnd), m_minShiftTime, m_maxShiftTime))
+            return true;
+
+          // Programmes mostly come sorted by channel, so the previous one is probably done
+          if (channel->second != currentChannel && currentChannel != std::string::npos)
+            m_channelEpgs[currentChannel].PackProgrammesIfLarge();
+          currentChannel = channel->second;
+
+          m_channelEpgs[currentChannel].AddProgramme(element, length);
+          ++programmes;
+        }
+        return true;
+      });
 }
 
-void Epg::LoadEpgEntries(const xml_node& rootElement, int epgWindowStart, int epgWindowEnd)
+void Epg::SetShiftTimes()
 {
-  int minShiftTime = m_epgTimeShift;
-  int maxShiftTime = m_epgTimeShift;
+  m_minShiftTime = m_epgTimeShift;
+  m_maxShiftTime = m_epgTimeShift;
   if (!m_tsOverride)
   {
-    minShiftTime = SECONDS_IN_DAY;
-    maxShiftTime = -SECONDS_IN_DAY;
+    m_minShiftTime = SECONDS_IN_DAY;
+    m_maxShiftTime = -SECONDS_IN_DAY;
 
     for (const auto& channel : m_channels.GetChannelsList())
     {
-      if (channel.GetTvgShift() + m_epgTimeShift < minShiftTime)
-        minShiftTime = channel.GetTvgShift() + m_epgTimeShift;
-      if (channel.GetTvgShift() + m_epgTimeShift > maxShiftTime)
-        maxShiftTime = channel.GetTvgShift() + m_epgTimeShift;
+      m_minShiftTime = std::min(m_minShiftTime, channel.GetTvgShift() + m_epgTimeShift);
+      m_maxShiftTime = std::max(m_maxShiftTime, channel.GetTvgShift() + m_epgTimeShift);
     }
 
     for (const auto& mediaEntry : m_media.GetMediaEntryList())
     {
-      if (mediaEntry.GetTvgShift() + m_epgTimeShift < minShiftTime)
-        minShiftTime = mediaEntry.GetTvgShift() + m_epgTimeShift;
-      if (mediaEntry.GetTvgShift() + m_epgTimeShift > maxShiftTime)
-        maxShiftTime = mediaEntry.GetTvgShift() + m_epgTimeShift;
+      m_minShiftTime = std::min(m_minShiftTime, mediaEntry.GetTvgShift() + m_epgTimeShift);
+      m_maxShiftTime = std::max(m_maxShiftTime, mediaEntry.GetTvgShift() + m_epgTimeShift);
     }
   }
-
-  ChannelEpg* channelEpg = nullptr;
-  int count = 0;
-
-  for (const auto& programmeNode : rootElement.children("programme"))
-  {
-    std::string id;
-    if (!GetAttributeValue(programmeNode, "channel", id))
-      continue;
-
-    if (!channelEpg || !StringUtils::EqualsNoCase(channelEpg->GetId(), id))
-    {
-      if (!(channelEpg = FindEpgForChannel(id)))
-        continue;
-    }
-
-    EpgEntry entry{m_settings};
-    if (entry.UpdateFrom(programmeNode, id, epgWindowStart, epgWindowEnd, minShiftTime, maxShiftTime))
-    {
-      count++;
-
-      channelEpg->AddEpgEntry(entry);
-    }
-  }
-
-  Logger::Log(LEVEL_INFO, "%s - Loaded '%d' EPG entries.", __FUNCTION__, count);
 }
 
+void Epg::ClearChannelEpgs()
+{
+  m_loaded = false;
+  m_unpackedChannel = nullptr;
+  m_unpackedEntries.clear();
+  m_channelEpgs.clear();
+}
+
+std::map<time_t, EpgEntry>& Epg::GetEpgEntries(const ChannelEpg& channelEpg) const
+{
+  if (m_unpackedChannel == &channelEpg)
+    return m_unpackedEntries;
+
+  m_unpackedChannel = nullptr;
+  m_unpackedEntries.clear();
+
+  channelEpg.ForEachProgramme(
+      [&](const xml_node& programmeNode)
+      {
+        EpgEntry entry{m_settings};
+        if (entry.UpdateFrom(programmeNode, channelEpg.GetId(), static_cast<int>(m_loadedWindowStart), static_cast<int>(m_loadedWindowEnd), m_minShiftTime, m_maxShiftTime))
+          m_unpackedEntries[entry.GetStartTime()] = std::move(entry);
+      });
+
+  m_unpackedChannel = &channelEpg;
+  return m_unpackedEntries;
+}
 
 void Epg::ReloadEPG()
 {
@@ -374,7 +333,8 @@ void Epg::ReloadEPG()
 
   Clear();
 
-  if (LoadEPG(m_lastStart, m_lastEnd))
+  const time_t now = std::time(nullptr);
+  if (LoadEPG(now - m_epgMaxPastDaysSeconds, now + m_epgMaxFutureDaysSeconds + WINDOW_MARGIN_SECS))
   {
     MergeEpgDataIntoMedia();
 
@@ -394,8 +354,11 @@ PVR_ERROR Epg::GetEPGForChannel(int channelUid, time_t epgWindowStart, time_t ep
 
     if (epgWindowStart > m_lastStart || epgWindowEnd > m_lastEnd)
     {
-      // reload EPG for new time interval only
-      LoadEPG(epgWindowStart, epgWindowEnd);
+      // reload EPG for new time interval only, unless it was only just loaded at startup
+      const bool justLoaded = m_loaded && std::chrono::steady_clock::now() - m_loadedTime < std::chrono::minutes(30) &&
+                              m_loadedWindowStart <= epgWindowStart && m_loadedWindowEnd >= epgWindowEnd;
+      if (!justLoaded)
+        LoadEPG(epgWindowStart, epgWindowEnd);
       {
         MergeEpgDataIntoMedia();
 
@@ -406,12 +369,12 @@ PVR_ERROR Epg::GetEPGForChannel(int channelUid, time_t epgWindowStart, time_t ep
     }
 
     ChannelEpg* channelEpg = FindEpgForChannel(myChannel);
-    if (!channelEpg || channelEpg->GetEpgEntries().size() == 0)
+    if (!channelEpg || !channelEpg->HasProgrammes())
       return PVR_ERROR_NO_ERROR;
 
     int shift = GetEPGTimezoneShiftSecs(myChannel);
 
-    for (auto& epgEntryPair : channelEpg->GetEpgEntries())
+    for (auto& epgEntryPair : GetEpgEntries(*channelEpg))
     {
       auto& epgEntry = epgEntryPair.second;
       if ((epgEntry.GetEndTime() + shift) < epgWindowStart)
@@ -610,12 +573,12 @@ EpgEntry* Epg::GetLiveEPGEntry(const Channel& myChannel) const
 EpgEntry* Epg::GetEPGEntry(const Channel& myChannel, time_t lookupTime) const
 {
   ChannelEpg* channelEpg = FindEpgForChannel(myChannel);
-  if (!channelEpg || channelEpg->GetEpgEntries().size() == 0)
+  if (!channelEpg || !channelEpg->HasProgrammes())
     return nullptr;
 
   int shift = GetEPGTimezoneShiftSecs(myChannel);
 
-  for (auto& epgEntryPair : channelEpg->GetEpgEntries())
+  for (auto& epgEntryPair : GetEpgEntries(*channelEpg))
   {
     auto& epgEntry = epgEntryPair.second;
     time_t startTime = epgEntry.GetStartTime() + shift;
@@ -643,7 +606,7 @@ void Epg::MergeEpgDataIntoMedia()
     // If we have a channel EPG with entries for this media entry
     // then return the first entry as matching. This is a common pattern
     // for channel that only contain a single media item.
-    if (channelEpg && !channelEpg->GetEpgEntries().empty())
-      mediaEntry.UpdateFrom(channelEpg->GetEpgEntries().begin()->second, m_genreMappings);
+    if (channelEpg && !GetEpgEntries(*channelEpg).empty())
+      mediaEntry.UpdateFrom(GetEpgEntries(*channelEpg).begin()->second, m_genreMappings);
   }
 }
