@@ -10,11 +10,14 @@
 #include "iptvsimple/InstanceSettings.h"
 #include "iptvsimple/XtreamCodes.h"
 #include "iptvsimple/utilities/Logger.h"
+#include "iptvsimple/utilities/StreamUtils.h"
 #include "iptvsimple/utilities/TimeUtils.h"
 #include "iptvsimple/utilities/WebUtils.h"
 
-#include <ctime>
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <ctime>
 
 #include <kodi/Filesystem.h>
 #include <kodi/tools/StringUtils.h>
@@ -23,6 +26,71 @@ using namespace iptvsimple;
 using namespace iptvsimple::data;
 using namespace iptvsimple::utilities;
 using namespace kodi::tools;
+
+namespace
+{
+constexpr int HLS_CONNECTION_TIMEOUT_SECS = 5;
+constexpr auto HLS_OPEN_TIMEOUT = std::chrono::seconds(45);
+// Keep reads short so that stopping stays responsive and Kodi can show it is buffering. Allow
+// longer while Kodi is still detecting the streams, as it treats a failed read as an error then.
+constexpr auto HLS_READ_TIMEOUT = std::chrono::milliseconds(1000);
+constexpr auto HLS_PROBE_READ_TIMEOUT = std::chrono::milliseconds(10000);
+constexpr uint64_t HLS_PROBE_BYTES = 5 * 1024 * 1024;
+
+HlsBuffer::Response FetchUrl(const HlsBuffer::Request& request, HlsBuffer::Transfer& transfer)
+{
+  HlsBuffer::Response response;
+  kodi::vfs::CFile file;
+  if (transfer.abort || !file.CURLCreate(request.url))
+    return response;
+
+  file.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "connection-timeout",
+                     std::to_string(HLS_CONNECTION_TIMEOUT_SECS));
+  file.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "seekable", "0");
+  if (request.length > 0)
+    file.CURLAddOption(ADDON_CURL_OPTION_HEADER, "Range",
+                       "bytes=" + std::to_string(request.offset) + "-" + std::to_string(request.offset + request.length - 1));
+  if (!file.CURLOpen(ADDON_READ_NO_CACHE))
+    return response;
+
+  if (request.length > 0)
+  {
+    // "bytes 0-1023/9437184"
+    const std::string range = file.GetPropertyValue(ADDON_FILE_PROPERTY_RESPONSE_HEADER, "Content-Range");
+    const size_t slash = range.find('/');
+    if (slash != std::string::npos)
+      transfer.fileSize = static_cast<size_t>(std::strtoull(range.c_str() + slash + 1, nullptr, 10));
+    response.partial = transfer.fileSize > 0;
+  }
+
+  response.effectiveUrl = file.GetPropertyValue(ADDON_FILE_PROPERTY_EFFECTIVE_URL, "");
+
+  const int64_t expected = file.GetLength();
+  if (expected > 0)
+    response.data.reserve(static_cast<size_t>(expected));
+
+  std::vector<char> buffer(64 * 1024);
+  ssize_t length = -1;
+  while (!transfer.abort && (length = file.Read(buffer.data(), buffer.size())) > 0)
+  {
+    response.data.append(buffer.data(), static_cast<size_t>(length));
+    transfer.received = response.data.size();
+  }
+
+  // A dropped connection must not pass for a complete file
+  response.ok = !transfer.abort && length == 0 && !response.data.empty() &&
+                (expected <= 0 || static_cast<int64_t>(response.data.size()) == expected);
+  return response;
+}
+
+void LogHls(HlsBuffer::LogLevel level, const std::string& message)
+{
+  const LogLevel addonLevel = level == HlsBuffer::LogLevel::WARNING ? LEVEL_WARNING
+                              : level == HlsBuffer::LogLevel::INFO  ? LEVEL_INFO
+                                                                    : LEVEL_DEBUG;
+  Logger::Log(addonLevel, "HlsBuffer - %s", message.c_str());
+}
+} // unnamed namespace
 
 IptvSimple::IptvSimple(const kodi::addon::IInstanceInfo& instance) : iptvsimple::IConnectionListener(instance), m_settings(new InstanceSettings(*this, instance))
 {
@@ -36,6 +104,9 @@ IptvSimple::IptvSimple(const kodi::addon::IInstanceInfo& instance) : iptvsimple:
 
 IptvSimple::~IptvSimple()
 {
+  CloseLiveStream();
+  m_closingHlsBuffers.clear(); // waits for them
+
   Logger::Log(LEVEL_DEBUG, "%s Stopping update thread...", __FUNCTION__);
   m_running = false;
   if (m_thread.joinable())
@@ -115,6 +186,7 @@ PVR_ERROR IptvSimple::GetCapabilities(kodi::addon::PVRCapabilities& capabilities
   capabilities.SetSupportsDescrambleInfo(false);
   capabilities.SetSupportsRecordings(true);
   capabilities.SetSupportsRecordingsDelete(false);
+  capabilities.SetHandlesInputStream(true);
 
   return PVR_ERROR_NO_ERROR;
 }
@@ -308,8 +380,12 @@ PVR_ERROR IptvSimple::GetChannelStreamProperties(const kodi::addon::PVRChannel& 
       streamURL = m_catchupController.ProcessStreamUrl(m_currentChannel);
 
     streamURL = StreamUtils::WebStreamExtractor(streamURL, m_currentChannel);
-    // The catchup controller already looked up the stream type of this URL
-    StreamUtils::SetAllStreamProperties(properties, m_currentChannel, streamURL, catchupUrl.empty(), catchupProperties, m_settings, m_catchupController.GetKnownStreamType(streamURL));
+
+    // Without a stream URL property Kodi reads the stream from us, see OpenLiveStream
+    if (catchupUrl.empty() && catchupProperties.empty() && PrepareHlsBuffer(channel, streamURL))
+      properties.emplace_back(PVR_STREAM_PROPERTY_MIMETYPE, StreamUtils::GetMimeType(StreamType::TS));
+    else
+      StreamUtils::SetAllStreamProperties(properties, m_currentChannel, streamURL, catchupUrl.empty(), catchupProperties, m_settings, m_catchupController.GetKnownStreamType(streamURL)); // the catchup controller already looked up the type
 
     Logger::Log(LogLevel::LEVEL_INFO, "%s - Live %s URL: %s", __FUNCTION__, catchupUrl.empty() ? "Stream" : "Catchup", WebUtils::RedactUrl(streamURL).c_str());
 
@@ -317,6 +393,125 @@ PVR_ERROR IptvSimple::GetChannelStreamProperties(const kodi::addon::PVRChannel& 
   }
 
   return PVR_ERROR_SERVER_ERROR;
+}
+
+bool IptvSimple::PrepareHlsBuffer(const kodi::addon::PVRChannel& channel, const std::string& streamURL)
+{
+  // Anything that was explicitly configured to be played differently is left alone
+  if (!m_settings->IsHlsBufferEnabled() || m_settings->UseInputstreamAdaptiveforHls() ||
+      m_currentChannel.IsRadio() || !m_currentChannel.GetInputStreamName().empty() ||
+      m_currentChannel.SupportsLiveStreamTimeshifting() ||
+      (m_currentChannel.IsCatchupSupported() && m_currentChannel.CatchupSupportsTimeshifting()) ||
+      !WebUtils::IsHttpUrl(streamURL) ||
+      StreamUtils::GetStreamType(streamURL, m_currentChannel.GetProperty(PVR_STREAM_PROPERTY_MIMETYPE), false) != StreamType::HLS)
+    return false;
+
+  // The part after '|' holds HTTP headers for Kodi, which apply to the segments too
+  const size_t optionsStart = streamURL.find('|');
+  const std::string url = streamURL.substr(0, optionsStart);
+
+  // One failed request must not cost the whole session its buffer
+  HlsBuffer::Transfer transfer;
+  HlsBuffer::Response response = FetchUrl({streamURL, 0, 0}, transfer);
+  if (!response.ok)
+    response = FetchUrl({streamURL, 0, 0}, transfer);
+  HlsBuffer::Playlist playlist;
+  if (response.ok)
+    playlist = HlsBuffer::ParsePlaylist(response.data, response.effectiveUrl.empty() ? url : response.effectiveUrl);
+
+  if (!playlist.supported || playlist.ended)
+  {
+    Logger::Log(LEVEL_INFO, "%s - Not a live playlist of plain MPEG-TS segments, playing without the read-ahead buffer", __FUNCTION__);
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(m_hlsMutex);
+  m_preparedHlsStream = {channel.GetUniqueId(), streamURL, std::move(playlist)};
+  return true;
+}
+
+std::shared_ptr<HlsBuffer> IptvSimple::GetHlsBuffer()
+{
+  std::lock_guard<std::mutex> lock(m_hlsMutex);
+  return m_hlsBuffer;
+}
+
+bool IptvSimple::OpenLiveStream(const kodi::addon::PVRChannel& channel)
+{
+  CloseLiveStream();
+
+  std::shared_ptr<HlsBuffer> buffer;
+  {
+    std::lock_guard<std::mutex> lock(m_hlsMutex);
+    if (m_preparedHlsStream.url.empty() || m_preparedHlsStream.channelUid != channel.GetUniqueId())
+      return false;
+
+    HlsBuffer::Options options;
+    options.bufferSecs = m_settings->GetHlsBufferSecs();
+    options.startSecs = std::min(m_settings->GetHlsBufferStartSecs(), options.bufferSecs);
+    options.connections = m_settings->GetHlsBufferConnections();
+
+    const std::string& fullUrl = m_preparedHlsStream.url;
+    const size_t optionsStart = fullUrl.find('|');
+    const std::string httpOptions = optionsStart == std::string::npos ? "" : fullUrl.substr(optionsStart);
+
+    buffer = std::make_shared<HlsBuffer>(
+        fullUrl.substr(0, optionsStart), m_preparedHlsStream.playlist, options,
+        [httpOptions](const HlsBuffer::Request& request, HlsBuffer::Transfer& transfer) { return FetchUrl({request.url + httpOptions, request.offset, request.length}, transfer); },
+        LogHls);
+    m_hlsBuffer = buffer;
+    m_hlsBytesRead = 0;
+    m_preparedHlsStream = {};
+  }
+
+  const auto started = std::chrono::steady_clock::now();
+  if (!buffer->WaitUntilReady(HLS_OPEN_TIMEOUT))
+  {
+    Logger::Log(LEVEL_ERROR, "%s - No video received from the server", __FUNCTION__);
+    CloseLiveStream();
+    return false;
+  }
+
+  Logger::Log(LEVEL_INFO, "%s - Read-ahead buffer ready after %.1f s with %.0f s of video", __FUNCTION__,
+              std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(), buffer->GetBufferedSecs());
+  return true;
+}
+
+void IptvSimple::CloseLiveStream()
+{
+  std::lock_guard<std::mutex> lock(m_hlsMutex);
+  if (!m_hlsBuffer)
+    return;
+
+  const HlsBuffer::Stats stats = m_hlsBuffer->GetStats();
+  Logger::Log(LEVEL_INFO, "%s - Read-ahead buffer: %u segments played, %u retries, %u second connections, %u skipped, ran empty %u times, lowest level %.0f s",
+              __FUNCTION__, stats.played, stats.retries, stats.races, stats.skipped, stats.underruns, std::max(0.0, stats.minBufferedSecs));
+
+  // A download that is stuck can take a while to give up, do not make the user wait for it
+  m_hlsBuffer->Stop();
+  m_closingHlsBuffers.erase(
+      std::remove_if(m_closingHlsBuffers.begin(), m_closingHlsBuffers.end(),
+                     [](const std::future<void>& closing) { return closing.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }),
+      m_closingHlsBuffers.end());
+  m_closingHlsBuffers.emplace_back(std::async(std::launch::async, [buffer = std::move(m_hlsBuffer)]() mutable { buffer.reset(); }));
+  m_hlsBuffer.reset();
+}
+
+int IptvSimple::ReadLiveStream(unsigned char* buffer, unsigned int size)
+{
+  const std::shared_ptr<HlsBuffer> hlsBuffer = GetHlsBuffer();
+  if (!hlsBuffer)
+    return -1;
+
+  const int length = hlsBuffer->Read(buffer, size, m_hlsBytesRead < HLS_PROBE_BYTES ? HLS_PROBE_READ_TIMEOUT : HLS_READ_TIMEOUT);
+  if (length > 0)
+    m_hlsBytesRead += static_cast<uint64_t>(length);
+  return length;
+}
+
+bool IptvSimple::CanPauseStream()
+{
+  return GetHlsBuffer() != nullptr;
 }
 
 bool IptvSimple::GetChannel(const kodi::addon::PVRChannel& channel, Channel& myChannel)

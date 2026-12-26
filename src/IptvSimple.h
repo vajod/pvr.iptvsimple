@@ -13,6 +13,7 @@
 #include "iptvsimple/ConnectionManager.h"
 #include "iptvsimple/Providers.h"
 #include "iptvsimple/Epg.h"
+#include "iptvsimple/HlsBuffer.h"
 #include "iptvsimple/IConnectionListener.h"
 #include "iptvsimple/Media.h"
 #include "iptvsimple/PlaylistLoader.h"
@@ -21,9 +22,12 @@
 #include <atomic>
 #include <cstdint>
 #include <ctime>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <kodi/addon-instance/PVR.h>
 
@@ -61,6 +65,12 @@ public:
   PVR_ERROR GetChannelsAmount(int& amount) override;
   PVR_ERROR GetChannels(bool radio, kodi::addon::PVRChannelsResultSet& results) override;
   PVR_ERROR GetChannelStreamProperties(const kodi::addon::PVRChannel& channel, PVR_SOURCE source, std::vector<kodi::addon::PVRStreamProperty>& properties) override;
+
+  // Only used for HLS channels played through the read-ahead buffer
+  bool OpenLiveStream(const kodi::addon::PVRChannel& channel) override;
+  void CloseLiveStream() override;
+  int ReadLiveStream(unsigned char* buffer, unsigned int size) override;
+  bool CanPauseStream() override;
 
   PVR_ERROR GetChannelGroupsAmount(int& amount) override;
   PVR_ERROR GetChannelGroups(bool radio, kodi::addon::PVRChannelGroupsResultSet& results) override;
@@ -118,6 +128,9 @@ private:
   bool WatchedFileChanged(WatchedFile& file);
   bool LocalFilesChanged();
 
+  bool PrepareHlsBuffer(const kodi::addon::PVRChannel& channel, const std::string& streamURL);
+  std::shared_ptr<iptvsimple::HlsBuffer> GetHlsBuffer();
+
   std::shared_ptr<iptvsimple::InstanceSettings> m_settings;
 
   iptvsimple::data::Channel m_currentChannel{m_settings};
@@ -137,4 +150,16 @@ private:
 
   WatchedFile m_watchedM3U;
   WatchedFile m_watchedEpg;
+
+  struct PreparedHlsStream
+  {
+    unsigned int channelUid = 0;
+    std::string url;
+    iptvsimple::HlsBuffer::Playlist playlist;
+  };
+  std::mutex m_hlsMutex;
+  PreparedHlsStream m_preparedHlsStream;
+  std::shared_ptr<iptvsimple::HlsBuffer> m_hlsBuffer;
+  uint64_t m_hlsBytesRead = 0;
+  std::vector<std::future<void>> m_closingHlsBuffers;
 };
